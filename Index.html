@@ -1,0 +1,290 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { motion } from "framer-motion";
+import { Search, Globe, ExternalLink, Filter } from "lucide-react";
+
+// ============================================================
+// Buscador Multimarket – MVP
+// - UI completa en React + Tailwind (previewable en el lienzo)
+// - Adaptadores por proveedor (Mercado Libre, Yapo, El Rastro, Facebook, Grupos)
+// - Estrategia híbrida:
+//     1) Donde haya API pública (ej: Mercado Libre), intenta consumo directo.
+//     2) En otros, genera enlaces profundos listos para abrir la búsqueda oficial.
+// - Preparado para conectar un backend (Node/Express, Flask, etc.) cuando quieras.
+// ============================================================
+
+// Tipos base
+export type ProviderId =
+  | "mercadolibre"
+  | "yapo"
+  | "elrastro"
+  | "facebook_marketplace"
+  | "facebook_groups";
+
+interface Provider {
+  id: ProviderId;
+  label: string;
+  description: string;
+  // Construye una URL de búsqueda para abrir el sitio oficial
+  buildSearchUrl: (query: string) => string;
+  // (Opcional) Búsqueda directa. En este MVP solo la usamos con Mercado Libre (API pública)
+  apiSearch?: (query: string) => Promise<SearchResult[]>;
+}
+
+export interface SearchResult {
+  id: string;
+  title: string;
+  price?: string;
+  thumbnail?: string;
+  source: ProviderId;
+  url: string; // enlace directo a la publicación o a la búsqueda
+  location?: string;
+  date?: string; // fecha del aviso si está disponible
+}
+
+// ===== Configuración de Proveedores =====
+const providers: Provider[] = [
+  {
+    id: "mercadolibre",
+    label: "Mercado Libre (CL)",
+    description: "Resultados via API pública y enlaces directos.",
+    buildSearchUrl: (q) => `https://listado.mercadolibre.cl/${encodeURIComponent(q)}`,
+    apiSearch: async (q) => {
+      // Intento de consulta directa a la API pública de Mercado Libre (Chile = site MLC)
+      // Nota: en navegación real, esto puede requerir CORS; en el lienzo podría estar bloqueado.
+      const api = `https://api.mercadolibre.com/sites/MLC/search?q=${encodeURIComponent(q)}`;
+      try {
+        const res = await fetch(api, { method: "GET" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const items: SearchResult[] = (data?.results || []).slice(0, 12).map((it: any) => ({
+          id: String(it.id),
+          title: it.title,
+          price: it.price ? `$${Intl.NumberFormat("es-CL").format(it.price)}` : undefined,
+          thumbnail: it.thumbnail || it.thumbnail_id ? `https://http2.mlstatic.com/D_${it.thumbnail_id}-O.jpg` : undefined,
+          source: "mercadolibre",
+          url: it.permalink || `https://articulo.mercadolibre.cl/${it.id}`,
+          location: it.seller_address?.city?.name,
+          date: it.stop_time ? new Date(it.stop_time).toLocaleDateString("es-CL") : undefined,
+        }));
+        return items;
+      } catch (e) {
+        // Fallback a 0 resultados si CORS bloquea; la UI seguirá mostrando enlace de búsqueda
+        return [];
+      }
+    },
+  },
+  {
+    id: "yapo",
+    label: "Yapo.cl",
+    description: "Clasificados Chile. Abre búsqueda oficial.",
+    buildSearchUrl: (q) => `https://www.yapo.cl/chile?q=${encodeURIComponent(q)}`,
+  },
+  {
+    id: "elrastro",
+    label: "El Rastro",
+    description: "Clasificados. Enlace de búsqueda (ajusta dominio si usas otra región).",
+    buildSearchUrl: (q) => `https://www.elrastro.com.cl/buscar?q=${encodeURIComponent(q)}`,
+  },
+  {
+    id: "facebook_marketplace",
+    label: "Facebook Marketplace",
+    description: "Requiere sesión en Facebook. Abre búsqueda directa.",
+    buildSearchUrl: (q) => `https://www.facebook.com/marketplace/search/?query=${encodeURIComponent(q)}`,
+  },
+  {
+    id: "facebook_groups",
+    label: "Grupos Públicos (Facebook)",
+    description: "Búsqueda en grupos públicos por palabra clave.",
+    buildSearchUrl: (q) => `https://www.facebook.com/search/groups/?q=${encodeURIComponent(q)}`,
+  },
+];
+
+// ===== UI Component =====
+export default function App() {
+  const [query, setQuery] = useState("");
+  const [active, setActive] = useState<ProviderId[]>([
+    "mercadolibre",
+    "yapo",
+    "elrastro",
+    "facebook_marketplace",
+    "facebook_groups",
+  ]);
+  const [loading, setLoading] = useState(false);
+  const [results, setResults] = useState<SearchResult[]>([]);
+  const [touched, setTouched] = useState(false);
+
+  const activeProviders = useMemo(
+    () => providers.filter((p) => active.includes(p.id)),
+    [active]
+  );
+
+  const toggleProvider = (id: ProviderId) => {
+    setActive((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const performSearch = async () => {
+    setTouched(true);
+    if (!query.trim()) return;
+    setLoading(true);
+    try {
+      // Ejecuta búsquedas en paralelo donde haya API disponible
+      const apiCapable = activeProviders.filter((p) => p.apiSearch);
+      const apiPromises = apiCapable.map((p) =>
+        p.apiSearch!(query).then((rows) => rows.map((r) => ({ ...r, source: p.id })))
+      );
+      const apiResults = (await Promise.allSettled(apiPromises))
+        .flatMap((pr) => (pr.status === "fulfilled" ? pr.value : []));
+
+      // Enlaces directos (sin datos de API – se representarán como pseudo-resultados)
+      const linkOnlyResults: SearchResult[] = activeProviders
+        .filter((p) => !p.apiSearch)
+        .map((p) => ({
+          id: `${p.id}-link`,
+          title: `Abrir búsqueda en ${p.label}`,
+          url: p.buildSearchUrl(query),
+          source: p.id,
+          price: undefined,
+          thumbnail: undefined,
+          location: undefined,
+          date: undefined,
+        }));
+
+      // Mezcla: prioriza API primero; luego enlaces
+      const merged = [...apiResults, ...linkOnlyResults];
+      setResults(merged);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Accesos rápidos con Enter
+  const onKeyDown: React.KeyboardEventHandler<HTMLInputElement> = (e) => {
+    if (e.key === "Enter") performSearch();
+  };
+
+  return (
+    <div className="min-h-screen bg-neutral-950 text-neutral-100 p-6">
+      <div className="max-w-5xl mx-auto">
+        {/* Header */}
+        <motion.header
+          initial={{ opacity: 0, y: -10 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="mb-6"
+        >
+          <h1 className="text-3xl md:text-4xl font-semibold tracking-tight">Buscador Multimarket</h1>
+          <p className="text-neutral-400 mt-2">Busca productos publicados recientemente en múltiples marketplaces y abre las publicaciones originales.</p>
+        </motion.header>
+
+        {/* Search Bar */}
+        <div className="bg-neutral-900 rounded-2xl p-4 shadow-lg border border-neutral-800">
+          <div className="flex items-center gap-3">
+            <Search className="w-5 h-5 opacity-70" />
+            <input
+              className="flex-1 bg-transparent outline-none placeholder-neutral-500 text-lg"
+              placeholder="Ej.: cámara Sony A7IV, iPhone 13, bicicleta pistera, etc."
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={onKeyDown}
+            />
+            <button
+              onClick={performSearch}
+              className="px-4 py-2 rounded-xl bg-white text-neutral-900 font-medium hover:opacity-90 transition disabled:opacity-50"
+              disabled={loading}
+            >
+              {loading ? "Buscando…" : "Buscar"}
+            </button>
+          </div>
+
+          {/* Provider toggles */}
+          <div className="mt-4 flex flex-wrap gap-2">
+            <span className="inline-flex items-center gap-2 text-sm text-neutral-400"><Filter className="w-4 h-4"/>Fuentes</span>
+            {providers.map((p) => (
+              <button
+                key={p.id}
+                onClick={() => toggleProvider(p.id)}
+                className={
+                  "text-sm px-3 py-1.5 rounded-full border transition " +
+                  (active.includes(p.id)
+                    ? "bg-neutral-800 border-neutral-700"
+                    : "bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-neutral-200")
+                }
+                title={p.description}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Results */}
+        <section className="mt-6">
+          {!touched && (
+            <div className="text-neutral-400 text-sm">Escribe un término y presiona Enter o "Buscar".</div>
+          )}
+
+          {touched && !loading && results.length === 0 && (
+            <div className="text-neutral-400">No se encontraron resultados. Prueba variando el término o abre los enlaces de búsqueda por sitio.</div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {results.map((r) => (
+              <motion.article
+                key={`${r.source}-${r.id}`}
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="bg-neutral-900 border border-neutral-800 rounded-2xl overflow-hidden shadow-lg"
+              >
+                {r.thumbnail ? (
+                  <a href={r.url} target="_blank" rel="noreferrer">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={r.thumbnail} alt={r.title} className="w-full h-40 object-cover" />
+                  </a>
+                ) : (
+                  <div className="h-40 flex items-center justify-center bg-neutral-800/40">
+                    <Globe className="w-8 h-8 text-neutral-500" />
+                  </div>
+                )}
+                <div className="p-4">
+                  <div className="text-xs uppercase tracking-wide text-neutral-400 mb-1">{labelFor(r.source)}</div>
+                  <h3 className="font-medium leading-snug line-clamp-2">{r.title}</h3>
+                  <div className="mt-2 flex items-center gap-3 text-sm text-neutral-300">
+                    {r.price && <span className="font-semibold">{r.price}</span>}
+                    {r.location && <span className="text-neutral-400">{r.location}</span>}
+                    {r.date && <span className="text-neutral-500">{r.date}</span>}
+                  </div>
+                  <div className="mt-3">
+                    <a
+                      href={r.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-2 text-sm px-3 py-1.5 rounded-xl bg-white text-neutral-900 hover:opacity-90"
+                    >
+                      Ver publicación <ExternalLink className="w-4 h-4" />
+                    </a>
+                  </div>
+                </div>
+              </motion.article>
+            ))}
+          </div>
+        </section>
+
+        {/* Footer / Notas legales y técnicas */}
+        <footer className="mt-10 text-xs text-neutral-500 space-y-2">
+          <p>
+            <strong>Notas:</strong> Este MVP usa una estrategia híbrida: API pública de Mercado Libre y enlaces oficiales para Yapo, El Rastro y Facebook. Para listar datos detallados de estos últimos, integra un backend que cumpla los Términos de Servicio y políticas de cada plataforma.
+          </p>
+          <p>
+            <strong>Próximos pasos sugeridos:</strong> (1) Backend con colas y cache (Redis) para consultas, (2) Normalización de campos (precio, ubicación, fecha), (3) Filtros por rango de precio y región, (4) Paginación y alertas.
+          </p>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+function labelFor(id: ProviderId) {
+  const p = providers.find((x) => x.id === id);
+  return p ? p.label : id;
+}
